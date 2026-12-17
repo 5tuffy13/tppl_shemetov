@@ -1,0 +1,5 @@
+leds 1;
+set 0 color #FF0000;
+on 0;
+wait 500ms;
+off 0;

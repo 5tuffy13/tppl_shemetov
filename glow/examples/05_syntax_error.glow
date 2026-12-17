@@ -1,0 +1,4 @@
+leds 4;
+repeat 2 {
+    on 0;
+    wait 100ms;

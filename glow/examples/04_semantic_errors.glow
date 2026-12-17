@@ -1,0 +1,2 @@
+leds 3;
+set 5 brightness 150%;

@@ -1,0 +1,14 @@
+leds 3;
+set all color #00AAFF;
+set all brightness 80%;
+repeat 2 {
+    on 0;
+    wait 300 ms;
+    off 0;
+    on 1;
+    wait 300 ms;
+    off 1;
+    on 2;
+    wait 300 ms;
+    off 2;
+}

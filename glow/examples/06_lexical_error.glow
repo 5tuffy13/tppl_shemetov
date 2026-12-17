@@ -1,0 +1,2 @@
+leds 4;
+set 0 color #GG0000;
