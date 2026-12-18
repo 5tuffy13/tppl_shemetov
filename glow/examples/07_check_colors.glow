@@ -1,0 +1,23 @@
+leds 8;
+set all brightness 100%;
+on all;
+
+repeat 10 {
+    set all color #FF0000;
+    wait 100ms;
+    set all color #0000FF;
+    wait 100ms;
+    set all color #00FF00;
+    wait 100ms;
+    set all color #FFFF00;
+    wait 100ms;
+    set all color #800080;
+    wait 100ms;
+    set all color #FFA500;
+    wait 100ms;
+    set all color #FFFFFF;
+    wait 100ms;
+    set all color #FF0000;
+    wait 100ms;
+    wait 2000ms;
+}
