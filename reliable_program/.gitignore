@@ -1,0 +1,8 @@
+temp_pressure.csv
+accel.csv
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+.DS_Store
