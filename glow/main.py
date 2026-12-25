@@ -515,7 +515,7 @@ class Device:
         path: str,
         out: Callable[[str], None] = print,
         timeout: float = 2.0,
-        greeting_timeout: float = 1.0,
+        greeting_timeout: float = 3.0,
     ) -> None:
         self.path = path
         self._out = out
@@ -525,7 +525,7 @@ class Device:
         self._buf = bytearray()
 
     def open(self) -> None:
-        """Открывает порт в raw-режиме 115200 бод и читает необязательное приветствие."""
+        """Открывает порт в raw-режиме 115200 бод и ждёт необязательное приветствие READY."""
         try:
             fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY)
         except OSError as exc:
@@ -545,9 +545,7 @@ class Device:
             raise DeviceError(f"не удалось открыть порт '{self.path}': {strerror}") from exc
 
         self._fd = fd
-        greeting = self._read_line(self.greeting_timeout)
-        if greeting:
-            self._out(f"<- {greeting}")
+        self._read_greeting()
 
     def close(self) -> None:
         """Закрывает файловый дескриптор порта."""
@@ -597,11 +595,35 @@ class Device:
             if line is not None:
                 return line
 
+    def _read_greeting(self) -> None:
+        deadline = time.monotonic() + self.greeting_timeout
+        while True:
+            line = self._read_line(deadline - time.monotonic())
+            if line is None:
+                return
+            if line == "READY":
+                self._out("<- READY")
+                return
+
+    def _drain_input(self) -> None:
+        self._buf.clear()
+        while True:
+            try:
+                ready, _, _ = select.select([self._fd], [], [], 0)
+                if not ready:
+                    return
+                chunk = os.read(self._fd, 256)
+            except (OSError, ValueError):
+                return
+            if not chunk:
+                return
+
     def send_frame(self, frame: str) -> None:
-        """Логирует и отправляет кадр на устройство, ожидая ответа OK."""
+        """Очищает входной буфер, отправляет кадр на устройство и ждёт ответа OK."""
         if self._fd is None:
             raise DeviceError("не удалось записать кадр в порт: порт закрыт")
 
+        self._drain_input()
         self._out(f"-> {frame}")
         data = (frame + "\n").encode("ascii")
         try:

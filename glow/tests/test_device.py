@@ -2,7 +2,9 @@
 
 import os
 import pty
+import select
 import termios
+import threading
 import time
 import tty
 
@@ -19,13 +21,27 @@ def _open_pty_pair():
     return master_fd, slave_fd, os.ttyname(slave_fd)
 
 
+def _make_responder_out(master_fd, logs, responses):
+    """Возвращает callback out, который пишет ответ в master после строки '-> ...'."""
+    pending = list(responses)
+
+    def _out(msg: str) -> None:
+        logs.append(msg)
+        if msg.startswith("-> ") and pending:
+            os.write(master_fd, pending.pop(0))
+
+    return _out
+
+
 def test_device_greeting_and_ok_exchange():
     master_fd, slave_fd, slave_path = _open_pty_pair()
     logs = []
     try:
-        os.write(master_fd, b"READY\nOK\n")
+        assert main.Device(slave_path).greeting_timeout == 3.0
+        os.write(master_fd, b"READY\n")
         frame = "F" + "FF0000" + ("000000" * 7)
-        with main.Device(slave_path, out=logs.append, timeout=0.2, greeting_timeout=0.1) as dev:
+        out = _make_responder_out(master_fd, logs, [b"OK\n"])
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.2) as dev:
             dev.send_frame(frame)
         assert logs == [
             "<- READY",
@@ -37,13 +53,61 @@ def test_device_greeting_and_ok_exchange():
         os.close(slave_fd)
 
 
-def test_device_without_greeting_continues():
+def test_device_boot_noise_before_ready():
     master_fd, slave_fd, slave_path = _open_pty_pair()
     logs = []
     try:
+        os.write(master_fd, b"\r\nets Jan  8 2013\r\nboot mode:(3,6)\nREADY\n")
+        frame = "F" + "00FF00" + ("000000" * 7)
+        out = _make_responder_out(master_fd, logs, [b"OK\n"])
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.2) as dev:
+            dev.send_frame(frame)
+        assert logs == [
+            "<- READY",
+            f"-> {frame}",
+            "<- OK",
+        ]
+    finally:
+        os.close(master_fd)
+        os.close(slave_fd)
+
+
+def test_device_late_ready_after_open_starts():
+    master_fd, slave_fd, slave_path = _open_pty_pair()
+    logs = []
+
+    def send_delayed_ready():
+        time.sleep(0.03)
+        os.write(master_fd, b"init\r\n")
+        time.sleep(0.03)
+        os.write(master_fd, b"READY\n")
+
+    sender = threading.Thread(target=send_delayed_ready, daemon=True)
+    try:
+        sender.start()
+        frame = "F" + "0000FF" + ("000000" * 7)
+        out = _make_responder_out(master_fd, logs, [b"OK\n"])
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.5) as dev:
+            dev.send_frame(frame)
+        assert logs == [
+            "<- READY",
+            f"-> {frame}",
+            "<- OK",
+        ]
+    finally:
+        sender.join(timeout=1.0)
+        os.close(master_fd)
+        os.close(slave_fd)
+
+
+def test_device_without_greeting_and_noise_only_continues():
+    master_fd, slave_fd, slave_path = _open_pty_pair()
+    logs = []
+    try:
+        os.write(master_fd, b"boot noise without ready\n")
         frame = "F" + ("000000" * 8)
-        with main.Device(slave_path, out=logs.append, timeout=0.2, greeting_timeout=0.05) as dev:
-            os.write(master_fd, b"OK\r\n")
+        out = _make_responder_out(master_fd, logs, [b"OK\r\n"])
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.05) as dev:
             dev.send_frame(frame)
         assert logs == [f"-> {frame}", "<- OK"]
     finally:
@@ -51,17 +115,43 @@ def test_device_without_greeting_continues():
         os.close(slave_fd)
 
 
+def test_device_drain_input_discards_stale_data_and_buffer():
+    master_fd, slave_fd, slave_path = _open_pty_pair()
+    logs = []
+    try:
+        os.write(master_fd, b"READY\nLEFTOVER\n")
+        frame = "F" + "112233" + ("000000" * 7)
+        out = _make_responder_out(master_fd, logs, [b"OK\n", b"OK\n"])
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.2) as dev:
+            # Имитируем незавершённый кусок в _buf и >256 байт грязи в порту.
+            dev._buf.extend(b"partial_buf")
+            os.write(master_fd, (b"JUNK\n" * 70) + b"tail")
+            dev.send_frame(frame)
+            assert dev._buf == bytearray()
+            dev.send_frame(frame)
+        assert logs == [
+            "<- READY",
+            f"-> {frame}",
+            "<- OK",
+            f"-> {frame}",
+            "<- OK",
+        ]
+    finally:
+        os.close(master_fd)
+        os.close(slave_fd)
+
+
 def test_device_err_and_unexpected_response():
     master_fd, slave_fd, slave_path = _open_pty_pair()
+    logs = []
     frame = "F" + ("000000" * 8)
     try:
-        with main.Device(slave_path, out=lambda _: None, timeout=0.2, greeting_timeout=0.02) as dev:
-            os.write(master_fd, b"ERR\n")
+        out = _make_responder_out(master_fd, logs, [b"ERR\n", b"WAT\n"])
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.02) as dev:
             with pytest.raises(main.DeviceError) as exc_err:
                 dev.send_frame(frame)
             assert str(exc_err.value) == f"на кадр {frame} устройство ответило ERR"
 
-            os.write(master_fd, b"WAT\n")
             with pytest.raises(main.DeviceError) as exc_bad:
                 dev.send_frame(frame)
             assert str(exc_bad.value) == f"неожиданный ответ устройства на кадр {frame}: 'WAT'"
@@ -102,7 +192,7 @@ def test_device_eof_and_os_read_error(monkeypatch):
         if slave_fd != -1:
             os.close(slave_fd)
 
-    # Имитируем EOF и OSError при чтении ответа на отправленный кадр.
+    # Имитируем EOF и OSError при чтении ответа на отправленный кадр (и при дренаже).
     master_fd2, slave_fd2, slave_path2 = _open_pty_pair()
     try:
         with main.Device(slave_path2, out=lambda _: None, timeout=0.1, greeting_timeout=0.0) as dev:
@@ -150,7 +240,7 @@ def test_device_write_errors_and_safe_close():
             dev.send_frame(frame)
         assert "не удалось записать кадр в порт" in str(exc_closed.value)
 
-        # Закрываем дескриптор напрямую: os.write и повторный close() должны выстоять.
+        # Закрываем дескриптор напрямую: дренаж должен выстоять, а os.write и close() не упасть.
         dev.open()
         os.close(dev._fd)
         with pytest.raises(main.DeviceError) as exc_badfd:
@@ -176,8 +266,8 @@ def test_device_mode_wait_uses_injected_sleeper():
         "off 0;\n"
     )
     try:
-        os.write(master_fd, b"OK\nOK\nOK\nOK\n")
-        with main.Device(slave_path, out=logs.append, timeout=0.2, greeting_timeout=0.0) as dev:
+        out = _make_responder_out(master_fd, logs, [b"OK\n"] * 4)
+        with main.Device(slave_path, out=out, timeout=0.2, greeting_timeout=0.0) as dev:
             main.Interpreter(out=logs.append, sleeper=sleeps.append).run(program, device=dev)
         assert sleeps == [0.5, 1.0]
         expected_on = "F" + "800000" + ("000000" * 7)
@@ -208,13 +298,42 @@ def test_device_cli_integration_and_max_8_leds_limit(tmp_path, monkeypatch):
     assert out == ""
     assert err == "Строка 1: в режиме устройства поддерживается не более 8 светодиодов (задано 9)\n"
 
-    # Полный прогон main.main([prog, "--device", slave_path]) через pty.
+    # Полный прогон main.main([prog, "--device", slave_path]) через pty с честным responder-потоком.
     master_fd, slave_fd, slave_path = _open_pty_pair()
     monkeypatch.setattr(time, "sleep", lambda _sec: None)
+    stop_event = threading.Event()
+    received_frames = []
+
+    def responder():
+        buf = bytearray()
+        while not stop_event.is_set():
+            try:
+                ready, _, _ = select.select([master_fd], [], [], 0.02)
+            except (OSError, ValueError):
+                return
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf.extend(chunk)
+            while True:
+                idx = buf.find(b"\n")
+                if idx == -1:
+                    break
+                line = bytes(buf[:idx]).rstrip(b"\r").decode("ascii", errors="replace")
+                del buf[: idx + 1]
+                if line:
+                    received_frames.append(line)
+                    os.write(master_fd, b"OK\n")
+
+    worker = threading.Thread(target=responder, daemon=True)
     try:
-        os.write(master_fd, b"READY\nOK\nOK\nOK\n")
-        # В этом тесте реальный Device использует greeting_timeout=1.0, но READY уже в буфере,
-        # поэтому _read_line сразу возвращает READY без ожидания.
+        os.write(master_fd, b"READY\n")
+        worker.start()
         code, out, err = run_cli(
             tmp_path,
             "leds 1;\nset 0 color #FF0000;\non 0;\nwait 500ms;\noff 0;\n",
@@ -224,6 +343,7 @@ def test_device_cli_integration_and_max_8_leds_limit(tmp_path, monkeypatch):
         assert err == ""
         frame_off = "F" + ("000000" * 8)
         frame_on = "F" + "FF0000" + ("000000" * 7)
+        assert received_frames == [frame_off, frame_on, frame_off]
         assert out == (
             "<- READY\n"
             f"-> {frame_off}\n"
@@ -234,5 +354,7 @@ def test_device_cli_integration_and_max_8_leds_limit(tmp_path, monkeypatch):
             "<- OK\n"
         )
     finally:
+        stop_event.set()
+        worker.join(timeout=1.0)
         os.close(master_fd)
         os.close(slave_fd)
