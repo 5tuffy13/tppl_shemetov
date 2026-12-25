@@ -10,9 +10,10 @@
 cd reliable_program
 
 make              # тесты pytest (цель по умолчанию)
-make coverage     # тесты + отчёт о покрытии main.py
+make coverage     # тесты + отчёт о покрытии main.py и clean_csv.py
 make run          # сбор данных в течение DURATION секунд (по умолчанию 10)
 make demo         # короткий живой запуск (5 с) к учебным серверам
+make clean-csv    # пост-очистка temp_pressure.csv и accel.csv
 make clean        # удалить .venv, кеши и созданные CSV-файлы
 make help         # список всех целей
 ```
@@ -33,9 +34,10 @@ server2: received=325, valid=227, saved=224
 | Цель | Назначение |
 | --- | --- |
 | `make` / `make test` | Создать `.venv` (через `uv`, иначе `python3 -m venv`) и запустить `pytest -q tests` |
-| `make coverage` | Запустить тесты с отчётом покрытия `main.py` (`--cov-report=term-missing`) |
+| `make coverage` | Запустить тесты с отчётом покрытия `main.py` и `clean_csv.py` (`--cov-report=term-missing`) |
 | `make run` | Выполнить `python main.py --duration $(DURATION)` (по умолчанию `DURATION=10`) |
 | `make demo` | Выполнить `python main.py --duration 5` к реальным учебным серверам; создаёт `temp_pressure.csv` и `accel.csv` в каталоге работы (удаляются `make clean`), без доступа к сети вернёт нулевые счётчики |
+| `make clean-csv` | Выполнить `python3 clean_csv.py` для пост-очистки существующих `temp_pressure.csv` и `accel.csv` |
 | `make clean` | Удалить `.venv`, `__pycache__`, `tests/__pycache__`, `.pytest_cache`, `.coverage`, `htmlcov`, `temp_pressure.csv`, `accel.csv` |
 | `make help` | Показать краткую справку по целям |
 
@@ -44,16 +46,18 @@ server2: received=325, valid=227, saved=224
 ```text
 reliable_program/
     main.py            # протокол, выбор хоста, потоки-сборщики, дедупликация, CLI
-    Makefile           # цели test, coverage, run, demo, clean, help
+    clean_csv.py       # пост-очистка готовых CSV-файлов (CLI и clean_file)
+    Makefile           # цели test, coverage, run, demo, clean-csv, clean, help
     README.md          # это описание
     .gitignore         # исключения для CSV-вывода, .venv, кешей и отчётов покрытия
     examples/
         temp_pressure_sample.csv  # пример формата CSV для server1
         accel_sample.csv          # пример формата CSV для server2
     tests/
-        conftest.py    # добавляет корень работы в sys.path
-        fake_server.py # локальный многопоточный TCP-сервер на 127.0.0.1
-        test_main.py   # модульные, интеграционные и CLI-тесты (100 % main.py)
+        conftest.py         # добавляет корень работы в sys.path
+        fake_server.py      # локальный многопоточный TCP-сервер на 127.0.0.1
+        test_main.py        # модульные, интеграционные и CLI-тесты (100 % main.py)
+        test_clean_csv.py   # тесты утилиты очистки CSV (100 % clean_csv.py)
 ```
 
 ## Протокол и форматы данных
@@ -144,11 +148,45 @@ server2: received=<n>, valid=<n>, saved=<n>
    - `TS_MIN_US = 1704067200000000`, `TS_MAX_US = 1893456000000000`;
    - `TEMP_RANGE = (-50.0, 100.0)`, `PRESSURE_RANGE = (500, 1500)`, `ACCEL_RANGE = (-500, 500)`.
 
+## Пост-очистка CSV-файлов (`clean_csv.py`)
+
+Отдельная утилита `clean_csv.py` предназначена для пост-очистки уже собранных или объединённых CSV-файлов (`temp_pressure.csv` и `accel.csv`, а также файлов с произвольным именем, определяемых по заголовку). Как и `main.py`, она использует только стандартную библиотеку Python без `eval`/`exec`/`ast.literal_eval` и совместима с Python 3.9.6 и 3.14.
+
+### Примеры запуска
+
+```bash
+python3 clean_csv.py                              # очистить существующие temp_pressure.csv и accel.csv в текущем каталоге
+python3 clean_csv.py path/to/file.csv             # очистить указанные файлы
+python3 clean_csv.py --dry-run temp_pressure.csv  # только подсчёт без изменения файлов
+python3 clean_csv.py --help                       # справка на русском
+make clean-csv                                    # запуск очистки в текущем каталоге
+```
+
+Функцию `clean_file(path, dry_run=False)` и структуру `CleanStats` можно импортировать из `clean_csv` в Python-коде.
+
+### Правила очистки
+
+- **Определение типа по заголовку**: поддерживаются заголовки `timestamp_us,temperature,pressure` и `timestamp_us,x,y,z`. Пустой файл или файл с неизвестным заголовком считается ошибкой.
+- **Удаление некорректных строк (`invalid`)**: пустые строки, битые CSV-строки (включая нулевые байты), неверное число колонок, нечисловые или неконечные значения (`NaN`, `inf`, подчёркивания, не-ASCII цифры), лишние строки заголовка внутри файла и значения вне диапазонов `main.py` (`TS_MIN_US..TS_MAX_US`, `TEMP_RANGE`, `PRESSURE_RANGE`, `ACCEL_RANGE`).
+- **Удаление дубликатов (`duplicates`)**: после приведения валидной строки к каноничному формату `main.py` (например, `temperature` с двумя знаками после запятой) сохраняется только первое вхождение каждой уникальной строки; исходный порядок оставшихся строк не меняется.
+- **Атомарная перезапись**: изменения записываются во временный файл в том же каталоге с `fsync` и атомарно заменяют исходный файл через `os.replace`. Если файл уже чист и каноничен (или задан `--dry-run`), диск не перезаписывается.
+
+### Вывод и коды возврата `clean_csv.py`
+
+Для каждого успешно обработанного файла в `stdout` печатается строка:
+
+```text
+temp_pressure.csv: kept=210, removed=5, duplicates=2, invalid=3
+```
+
+При `--dry-run` в конец строки добавляется пометка ` (dry-run)`. Ошибки чтения, записи, отсутствия файлов и неверного заголовка выводятся в `stderr` с возвратом кода `1` (некорректные флаги CLI — `2`, успешное завершение — `0`).
+
 ## Тесты и покрытие
 
-Все автотесты работают локально через `FakeTCPServer` на `127.0.0.1` со свободными портами без обращения к реальной сети. Команда `make coverage` обеспечивает **100 % покрытие операторов** `main.py` (`0 missed`):
+Все автотесты работают локально через `FakeTCPServer` на `127.0.0.1` со свободными портами и временные файлы без обращения к реальной сети. Команда `make coverage` обеспечивает **100 % покрытие операторов** `main.py` и `clean_csv.py` (`0 missed`):
 
 - `test_main.py` покрывает чистые функции (`checksum_ok`, `recv_exact`, `parse_valid`, `is_plausible`, `has_leftover`, `render_*`, `format_summary`, `positive_seconds`), `Collector`, `probe_host`/`resolve_hosts`, переподключение после битой контрольной суммы и 29-байтного хвоста, сохранение сессии на отравленном пакете, частичные пакеты и молчаливые таймауты, отказ в соединении и изоляцию серверов, дедупликацию, ограничение числа подключений `<= 4`, CLI (`--duration`, ошибки открытия CSV) и запуск через `__main__`.
+- `test_clean_csv.py` покрывает определение формата по заголовку, валидацию/нормализацию строк, удаление дубликатов/выбросов/битых строк, `--dry-run`, атомарную запись и восстановление при ошибке `os.replace`, ошибки пустого файла/неверного заголовка/чтения и все режимы CLI (`clean_csv.py` с аргументами, без аргументов, `--dry-run`, `--help`, коды возврата).
 
 ## Ограничения
 
