@@ -1,23 +1,54 @@
 leds 8;
-set all brightness 100%;
-on all;
+
+set 0 color #FF0000;
+set 1 color #0000FF;
+set 2 color #00FF00;
+set 3 color #FFFF00;
+set 4 color #8000FF;
+set 5 color #FF8000;
+set 6 color #FFFFFF;
+set 7 color #FF0000;
 
 repeat 10 {
-    set all color #FF0000;
+    on 0;
     wait 100ms;
-    set all color #0000FF;
+    off 0;
+
+
+    on 1;
     wait 100ms;
-    set all color #00FF00;
+    off 1;
+
+
+    on 2;
     wait 100ms;
-    set all color #FFFF00;
+    off 2;
+
+
+    on 3;
     wait 100ms;
-    set all color #800080;
+    off 3;
+
+
+    on 4;
     wait 100ms;
-    set all color #FFA500;
+    off 4;
+
+
+    on 5;
     wait 100ms;
-    set all color #FFFFFF;
+    off 5;
+
+
+    on 6;
     wait 100ms;
-    set all color #FF0000;
+    off 6;
+
+
+    on 7;
     wait 100ms;
-    wait 2000ms;
+    off 7;
+
+
+    wait 2s;
 }
